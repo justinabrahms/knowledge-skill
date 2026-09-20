@@ -43,6 +43,17 @@ existing CODEOWNERS episode. This never confirms a relation:
 knowledge extract <episode-id> --extractor codeowners
 ```
 
+To make authored fact links and explicit repository metadata visible in the
+graph, queue the same reviewable relation candidates from confirmed facts:
+
+```bash
+knowledge backfill-relations --dry-run
+knowledge backfill-relations
+```
+
+This uses only `[[fact-id]]` links and a fact's `repo` field; it does not infer
+relationships from prose. Candidates remain unvetted until human review.
+
 Do not ingest secrets, credentials, one-off task status, or narrative reasoning.
 Long-form investigation belongs in session notes.
 

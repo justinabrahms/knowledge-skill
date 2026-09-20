@@ -13,6 +13,7 @@ hold for yours. `knowledge tune` derives your own.*
     knowledge init                       # writes .knowledge.yml + the store + the agent protocol
     knowledge ingest "raw observation"   # unlimited, untrusted evidence capture
     knowledge extract <episode>           # explicit source → pending typed candidates
+    knowledge backfill-relations --dry-run # explicit fact links/metadata → pending typed candidates
     knowledge migrate --dry-run           # inspect legacy-store migration
     knowledge propose "..." --topic t --provenance inferred --evidence "src/x.py:12"
     knowledge sweep                      # validate/refute deterministic assertions
@@ -156,6 +157,13 @@ it never becomes trusted memory until review. The extractor requires the
 episode to carry the repository it describes. It rejects ordinary prose and
 only handles explicit ownership declarations. Re-running it is safe: existing or near-duplicate
 candidates are reported without another write.
+
+`knowledge backfill-relations` makes the existing graph legible without
+guessing: it turns confirmed facts' authored `[[fact-id]]` links into
+`assertion:<id> —references→ assertion:<id>` candidates, and (by default) their
+explicit `repo` metadata into `—about_repo→ repo:<owner/name>` candidates. Start
+with `--dry-run`; re-running the write is idempotent. Both relation types remain
+pending until review.
 
 ## Retrieval
 

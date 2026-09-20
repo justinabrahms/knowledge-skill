@@ -45,7 +45,7 @@ fi
 while IFS= read -r pat; do
   case "$pat" in ''|'#'*) continue ;; esac
   hits=$(grep -rInE "$pat" . \
-      --exclude-dir=.git --exclude-dir=__pycache__ --exclude-dir=.pytest_cache \
+      --exclude=.git --exclude-dir=.git --exclude-dir=__pycache__ --exclude-dir=.pytest_cache \
       --exclude-dir=node_modules \
       --exclude="$(basename "$0")" 2>/dev/null)
   if [ -n "$hits" ]; then

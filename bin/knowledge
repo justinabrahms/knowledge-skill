@@ -1979,7 +1979,8 @@ def dependency_map_relations(text: str, repo: str) -> list[dict]:
     return relations
 
 
-def queue_extracted_candidate(episode_id: str, episode: dict, relation: dict, extractor: str) -> tuple[str, str]:
+def queue_extracted_candidate(episode_id: str, episode: dict, relation: dict, extractor: str,
+                              *, suppress_similarity: bool = False) -> tuple[str, str]:
     """Write an evidence-linked, untrusted candidate without changing trust."""
     text = str(relation["text"])
     identity = "|".join(str(relation[key]) for key in ("subject", "predicate", "object"))
@@ -1987,7 +1988,7 @@ def queue_extracted_candidate(episode_id: str, episode: dict, relation: dict, ex
     pid = f"{topic}-{hashlib.sha256(identity.encode()).hexdigest()[:12]}"
     if (pending_dir() / f"{pid}.yml").exists():
         return pid, "already_pending"
-    duplicate = find_near_duplicate(text)
+    duplicate = None if suppress_similarity else find_near_duplicate(text)
     if duplicate:
         return pid, f"near_duplicate:{duplicate[0]}:{duplicate[1]}"
 
@@ -1999,7 +2000,8 @@ def queue_extracted_candidate(episode_id: str, episode: dict, relation: dict, ex
         "scope": default_scope(),
         "confidence": "low",
         "provenance": "inferred",
-        "evidence": f"episode {episode_id} line {relation['line']}: {relation['raw']}",
+        "evidence": str(relation.get("evidence") or
+                        f"episode {episode_id} line {relation['line']}: {relation['raw']}"),
         "source": str(episode.get("source") or f"episode:{episode_id}"),
         "proposed_at": today_iso(),
         "repo": repo,
@@ -2017,6 +2019,111 @@ def queue_extracted_candidate(episode_id: str, episode: dict, relation: dict, ex
     append_event("assertion.extracted", pid, episode=episode_id, repo=repo,
                  extractor=extractor, line=relation["line"])
     return pid, "queued"
+
+
+WIKILINK = re.compile(r"\[\[([a-z0-9][a-z0-9-]*)\]\]", re.I)
+
+
+def fact_relation_candidates(fact_id: str, post: frontmatter.Post,
+                             *, include_repo: bool, known_facts: set[str]) -> list[dict]:
+    """Return only relations declared directly in confirmed fact metadata or body."""
+    relations: list[dict] = []
+    seen: set[tuple[str, str, str]] = set()
+    body = str(post.content or "")
+    for match in WIKILINK.finditer(body):
+        target = match.group(1)
+        if target not in known_facts:
+            continue
+        identity = (f"assertion:{fact_id}", "references", f"assertion:{target}")
+        if identity in seen:
+            continue
+        seen.add(identity)
+        relations.append({
+            "line": body[:match.start()].count("\n") + 1,
+            "raw": match.group(0),
+            "topic": "knowledge-graph",
+            "subject": identity[0],
+            "predicate": identity[1],
+            "object": identity[2],
+            "text": f"Assertion {fact_id} explicitly references assertion {target}.",
+            "evidence": f"confirmed assertion {fact_id} body line "
+                        f"{body[:match.start()].count(chr(10)) + 1}: {match.group(0)}",
+        })
+    repo = str(post.get("repo") or "")
+    if include_repo and repo:
+        identity = (f"assertion:{fact_id}", "about_repo", f"repo:{repo}")
+        if identity not in seen:
+            relations.append({
+                "line": 0,
+                "raw": f"repo: {repo}",
+                "topic": "knowledge-graph",
+                "subject": identity[0],
+                "predicate": identity[1],
+                "object": identity[2],
+                "text": f"Assertion {fact_id} is explicitly scoped to repository {repo}.",
+                "evidence": f"confirmed assertion {fact_id} metadata: repo: {repo}",
+            })
+    return relations
+
+
+@app.command("backfill-relations")
+def cmd_backfill_relations(
+    dry_run: bool = typer.Option(False, "--dry-run", help="Report candidates without queuing them."),
+    include_repo: bool = typer.Option(True, "--include-repo/--no-include-repo",
+                                      help="Also derive assertion→repository relations from explicit metadata."),
+    limit: int = typer.Option(0, "--limit", min=0, help="Maximum candidates to inspect or queue (0 = no limit)."),
+    as_json: bool = typer.Option(False, "--json"),
+):
+    """Propose typed graph relations from explicit confirmed-fact evidence only."""
+    rows: list[dict] = []
+    facts = all_facts()
+    known_facts = {
+        fact_id for fact_id, post in facts
+        if not post.get("invalidated_at")
+        and post.get("epistemic_status") not in {"refuted", "superseded"}
+    }
+    episodes_by_id = dict(all_episodes())
+    for fact_id, post in facts:
+        if post.get("invalidated_at") or post.get("epistemic_status") in {"refuted", "superseded"}:
+            continue
+        episode_ids = list(post.get("episodes") or [])
+        if not episode_ids:
+            continue
+        episode = episodes_by_id.get(episode_ids[0])
+        if episode is None:
+            continue
+        if post.get("repo"):
+            episode = {**episode, "repo": str(post["repo"])}
+        for relation in fact_relation_candidates(
+            fact_id, post, include_repo=include_repo, known_facts=known_facts,
+        ):
+            if limit and len(rows) >= limit:
+                break
+            if dry_run:
+                identity = "|".join(str(relation[key]) for key in ("subject", "predicate", "object"))
+                candidate_id = f"{relation['topic']}-{hashlib.sha256(identity.encode()).hexdigest()[:12]}"
+                status = "would_queue"
+            else:
+                candidate_id, status = queue_extracted_candidate(
+                    episode_ids[0], episode, relation, "fact-relation-backfill",
+                    suppress_similarity=True,
+                )
+            rows.append({"fact": fact_id, "id": candidate_id, "status": status, **relation})
+        if limit and len(rows) >= limit:
+            break
+    result = {
+        "extractor": "fact-relation-backfill",
+        "dry_run": dry_run,
+        "include_repo": include_repo,
+        "candidates": rows,
+    }
+    if as_json:
+        sys.stdout.write(json.dumps(result, indent=2) + "\n")
+        return
+    for row in rows:
+        console.print(f"[{row['status']}] {row['fact']}: {row['subject']} "
+                      f"—{row['predicate']}→ {row['object']}")
+    console.print(f"[dim]{len(rows)} explicit relation candidate(s) {'found' if dry_run else 'processed'}[/dim]")
 
 
 @app.command("extract")

@@ -912,6 +912,44 @@ class TestEpisodeIngestion:
 
 
 class TestTypedAssertionsAndGraph:
+    def test_fact_relation_backfill_only_uses_explicit_links_and_metadata(self, store):
+        from typer.testing import CliRunner
+        eid, _ = k.write_episode("Source evidence.", source="test")
+        add_fact(store, "target", "Target assertion.", episodes=[eid])
+        add_fact(
+            store, "source", "See [[target]] and [[target]].",
+            episodes=[eid], repo="acme/widgets",
+        )
+        runner = CliRunner()
+        result = runner.invoke(k.app, ["backfill-relations", "--dry-run", "--json"])
+        assert result.exit_code == 0, result.output
+        rows = json.loads(result.stdout)["candidates"]
+        edges = {(row["subject"], row["predicate"], row["object"]) for row in rows}
+        assert ("assertion:source", "references", "assertion:target") in edges
+        assert ("assertion:source", "about_repo", "repo:acme/widgets") in edges
+        assert len([row for row in rows if row["predicate"] == "references"]) == 1
+        assert not list((store / "pending").glob("knowledge-graph-*.yml"))
+
+    def test_fact_relation_backfill_queues_reviewable_typed_candidates(self, store):
+        from typer.testing import CliRunner
+        eid, _ = k.write_episode("Source evidence.", source="test")
+        add_fact(store, "target", "Target assertion.", episodes=[eid])
+        add_fact(store, "source", "See [[target]].", episodes=[eid])
+        result = CliRunner().invoke(k.app, ["backfill-relations", "--no-include-repo"])
+        assert result.exit_code == 0, result.output
+        pending = [data for _, data in k.all_pending()]
+        assert len(pending) == 1
+        assert pending[0]["subject"] == "assertion:source"
+        assert pending[0]["predicate"] == "references"
+        assert pending[0]["object"] == "assertion:target"
+        assert pending[0]["episodes"] == [eid]
+        assert pending[0]["evidence"] == "confirmed assertion source body line 1: [[target]]"
+
+        rerun = CliRunner().invoke(k.app, ["backfill-relations", "--no-include-repo", "--json"])
+        assert rerun.exit_code == 0, rerun.output
+        assert [row["status"] for row in json.loads(rerun.stdout)["candidates"]] == ["already_pending"]
+        assert len(k.all_pending()) == 1
+
     def test_confirm_preserves_typed_temporal_and_repo_fields(self, store):
         from typer.testing import CliRunner
         runner = CliRunner()
