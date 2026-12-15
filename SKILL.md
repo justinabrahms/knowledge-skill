@@ -134,6 +134,12 @@ defaults, but never fabricates typed graph relations from prose.
 `knowledge usage` reports whether retrieval is effective. `knowledge dupes` and
 `knowledge tune` use review outcomes to improve consolidation thresholds.
 
+`knowledge audit-scopes [--json]` flags facts whose `scope:` does not belong in
+the store: missing, outside the vocabulary (often carried in from another
+store), or `personal` inside an employer store. Set `org_scopes: [<scope>]` in
+the store's `.knowledge.yml` to mark it as an employer store; more than one
+means the store mixes employers. Read-only; exits 1 on findings.
+
 ## Watching for retrieval regressions
 
 `knowledge retrieval-health [--days N] [--by day|week|agent|repo]` buckets recall

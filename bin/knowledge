@@ -3411,6 +3411,35 @@ def cmd_rewrite(
     console.print(f"[green]Rewrote[/green] {fact_id}" + (" [dim](verified today)[/dim]" if verified else ""))
 
 
+@app.command("rescope")
+def cmd_rescope(
+    scope: str = typer.Argument(..., help="New scope; must be in the store's vocabulary."),
+    fact_ids: list[str] = typer.Argument(..., help="Facts to move to that scope."),
+):
+    """Change the scope of confirmed facts, keeping ids and bodies.
+
+    Nothing else edits `scope:` after confirmation, so a vocabulary change (a
+    scope split or rename) would otherwise mean hand-editing frontmatter.
+    Validates every id first, so a typo does not leave a half-applied batch.
+    """
+    validate_scope(scope)
+    posts = {}
+    for fid in fact_ids:
+        path = fact_path(fid)
+        if not path.exists():
+            err_console.print(f"[red]No such fact:[/red] {fid}")
+            raise typer.Exit(2)
+        posts[fid] = (path, frontmatter.load(path))
+    for fid, (path, post) in posts.items():
+        before = str(post.get("scope") or "")
+        if before == scope:
+            continue
+        post["scope"] = scope
+        path.write_text(frontmatter.dumps(post) + "\n")
+        append_event("assertion.rescoped", fid, scope_from=before, scope_to=scope)
+        console.print(f"[green]Rescoped[/green] {fid} [dim]{before or '(none)'} → {scope}[/dim]")
+
+
 @app.command("config")
 def cmd_config(
     path_only: bool = typer.Option(False, "--path", help="Print just the resolved store path."),
@@ -3431,6 +3460,8 @@ def cmd_config(
     console.print(f"[bold]settings[/bold]     {cfg.get('_source')}")
     console.print(f"[bold]scopes[/bold]       {', '.join(str(x) for x in cfg.get('scopes') or []) or '(none)'}"
                   f"  + {', '.join(f'{p}:<value>' for p in cfg.get('prefixed_scopes') or [])}")
+    if cfg.get("org_scopes"):
+        console.print(f"[bold]org scopes[/bold]   {', '.join(str(x) for x in cfg['org_scopes'])} [dim](employer store)[/dim]")
     t = Table(header_style="bold", show_edge=False)
     t.add_column("threshold"); t.add_column("value", justify="right")
     for k, v in cfg["thresholds"].items():
@@ -3697,6 +3728,80 @@ because a threshold fitted to one corpus says nothing about another:
                                "duplicate_cosine": dup_t})
     cfg_path.write_text(yaml.safe_dump(data, sort_keys=False, allow_unicode=True))
     console.print(f"[green]Wrote[/green] thresholds to {cfg_path}")
+
+
+def scope_in_vocabulary(scope: str) -> bool:
+    try:
+        validate_scope(scope)
+    except typer.BadParameter:
+        return False
+    return True
+
+
+def audit_scope_findings() -> list[dict]:
+    """Scope hygiene for the resolved store, as plain rows.
+
+    `scope:` is only checked against a vocabulary on write, so nothing notices
+    when a store drifts: employer facts filed `personal`, or a fact carried in
+    from another store whose scope this one does not recognise. Both matter the
+    day the store has to be handed back or archived. `org_scopes` in the
+    store's config names the literals that denote an employer; a store that
+    sets it is an employer store, and anything it holds as `personal` is a leak.
+    """
+    cfg = load_config()
+    org_scopes = [str(x) for x in cfg.get("org_scopes") or []]
+    # `personal_scopes: []` is meaningful: it turns the check off for a store that
+    # deliberately keeps portable facts tagged in place, so only None falls back.
+    raw_personal = cfg.get("personal_scopes")
+    personal = ["personal"] if raw_personal is None else [str(x) for x in raw_personal]
+    rows: list[dict] = []
+    if len(org_scopes) > 1:
+        rows.append({
+            "id": "(store)", "kind": "multiple-orgs", "scope": ", ".join(org_scopes),
+            "detail": "one store lists several employer scopes; split it per employer",
+        })
+    entries = [(fid, str(post.get("scope") or ""), "fact") for fid, post in all_facts()]
+    entries += [(pid, str(data.get("scope") or ""), "pending") for pid, data in all_pending()]
+    for ident, scope, state in entries:
+        if not scope:
+            kind, detail = "missing-scope", "no scope recorded"
+        elif not scope_in_vocabulary(scope):
+            kind, detail = "unknown-scope", "scope is not in this store's vocabulary (filed from another store?)"
+        elif org_scopes and scope in personal:
+            kind, detail = "personal-in-org-store", "personal fact inside an employer store"
+        else:
+            continue
+        rows.append({"id": ident, "kind": kind, "scope": scope, "state": state, "detail": detail})
+    return rows
+
+
+@app.command("audit-scopes")
+def cmd_audit_scopes(
+    as_json: bool = typer.Option(False, "--json", help="Machine-readable rows."),
+):
+    """Flag facts whose scope does not belong in this store.
+
+    Read-only. Exits 1 when anything is flagged, so it can run from cron or CI.
+    Set `org_scopes: [<employer-scope>]` in the store's config to mark it as an
+    employer store; without it only missing and out-of-vocabulary scopes are checked.
+    """
+    rows = audit_scope_findings()
+    if as_json:
+        sys.stdout.write(json.dumps(rows, indent=2) + "\n")
+    elif not rows:
+        console.print("[green]No scope findings.[/green]")
+    else:
+        table = Table(header_style="bold")
+        for col in ("id", "kind", "scope", "state", "detail"):
+            table.add_column(col, overflow="fold")
+        for r in rows:
+            table.add_row(r["id"], r["kind"], r["scope"], r.get("state", ""), r["detail"])
+        console.print(table)
+        console.print(f"[dim]{len(rows)} finding(s) in {knowledge_dir()}[/dim]")
+    if not load_config().get("org_scopes") and not as_json:
+        console.print("[dim]No `org_scopes` configured: employer-store checks skipped.[/dim]")
+    if rows:
+        raise typer.Exit(1)
 
 
 @app.command("dupes")

@@ -1542,3 +1542,87 @@ class TestRetrievalHealth:
         by_agent = json.loads(CliRunner().invoke(
             k.app, ["pending", "--agent", "claude", "--json"]).stdout)
         assert {r["id"] for r in by_agent} == {"ok", "oops"}
+
+
+class TestAuditScopes:
+    def _run(self, *args):
+        from typer.testing import CliRunner
+        return CliRunner().invoke(k.app, ["audit-scopes", *args])
+
+    def _configure(self, store, text):
+        (store / ".knowledge.yml").write_text(text)
+        k._CONFIG = None
+        k.load_config(reload=True)
+
+    def test_personal_fact_in_employer_store_is_flagged(self, store):
+        self._configure(store, "scopes: [acme-org, personal]\norg_scopes: [acme-org]\n")
+        add_fact(store, "deploy-rules", "Deploys need review.", scope="acme-org")
+        add_fact(store, "my-editor", "I use vim.", scope="personal")
+        res = self._run("--json")
+        assert res.exit_code == 1, res.output
+        rows = json.loads(res.stdout)
+        assert [(r["id"], r["kind"]) for r in rows] == [("my-editor", "personal-in-org-store")]
+
+    def test_out_of_vocabulary_scope_is_flagged_without_org_scopes(self, store):
+        self._configure(store, "scopes: [personal]\n")
+        add_fact(store, "carried-in", "From the old job.", scope="oldjob-org")
+        add_fact(store, "mine", "Mine.", scope="personal")
+        rows = json.loads(self._run("--json").stdout)
+        assert [(r["id"], r["kind"]) for r in rows] == [("carried-in", "unknown-scope")]
+
+    def test_two_employers_in_one_store_is_flagged(self, store):
+        self._configure(store, "scopes: [a-org, b-org]\norg_scopes: [a-org, b-org]\n")
+        rows = json.loads(self._run("--json").stdout)
+        assert [r["kind"] for r in rows] == ["multiple-orgs"]
+
+    def test_clean_store_exits_zero(self, store):
+        self._configure(store, "scopes: [acme-org, personal]\norg_scopes: [acme-org]\n")
+        add_fact(store, "deploy-rules", "Deploys need review.", scope="acme-org")
+        res = self._run()
+        assert res.exit_code == 0, res.output
+
+
+class TestRescope:
+    def _configure(self, store):
+        (store / ".knowledge.yml").write_text("scopes: [personal, work-durable, work-acme]\n")
+        k._CONFIG = None
+        k.load_config(reload=True)
+
+    def test_rescope_moves_facts_and_logs_event(self, store):
+        from typer.testing import CliRunner
+        self._configure(store)
+        add_fact(store, "a", "A.", scope="personal")
+        add_fact(store, "b", "B.", scope="personal")
+        res = CliRunner().invoke(k.app, ["rescope", "work-acme", "a", "b"])
+        assert res.exit_code == 0, res.output
+        assert frontmatter.load(store / "a.md")["scope"] == "work-acme"
+        assert frontmatter.load(store / "b.md")["scope"] == "work-acme"
+        assert "assertion.rescoped" in (store / k.EVENT_LOG_NAME).read_text()
+
+    def test_unknown_id_applies_nothing(self, store):
+        from typer.testing import CliRunner
+        self._configure(store)
+        add_fact(store, "a", "A.", scope="personal")
+        res = CliRunner().invoke(k.app, ["rescope", "work-acme", "a", "typo"])
+        assert res.exit_code == 2
+        assert frontmatter.load(store / "a.md")["scope"] == "personal"
+
+    def test_scope_outside_vocabulary_is_rejected(self, store):
+        from typer.testing import CliRunner
+        self._configure(store)
+        add_fact(store, "a", "A.", scope="personal")
+        res = CliRunner().invoke(k.app, ["rescope", "nope", "a"])
+        assert res.exit_code != 0
+        assert frontmatter.load(store / "a.md")["scope"] == "personal"
+
+
+class TestAuditScopesPortableTagging:
+    def test_empty_personal_scopes_disables_the_leak_check(self, store):
+        from typer.testing import CliRunner
+        (store / ".knowledge.yml").write_text(
+            "scopes: [acme-org, personal]\norg_scopes: [acme-org]\npersonal_scopes: []\n")
+        k._CONFIG = None
+        k.load_config(reload=True)
+        add_fact(store, "my-editor", "I use vim.", scope="personal")
+        res = CliRunner().invoke(k.app, ["audit-scopes"])
+        assert res.exit_code == 0, res.output
